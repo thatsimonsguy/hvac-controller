@@ -1,6 +1,7 @@
 package buffercontroller_test
 
 import (
+	"database/sql"
 	"testing"
 	"time"
 
@@ -8,8 +9,17 @@ import (
 
 	"github.com/thatsimonsguy/hvac-controller/internal/config"
 	"github.com/thatsimonsguy/hvac-controller/internal/controllers/buffercontroller"
+	"github.com/thatsimonsguy/hvac-controller/internal/device"
+	"github.com/thatsimonsguy/hvac-controller/internal/gpio"
 	"github.com/thatsimonsguy/hvac-controller/internal/model"
 )
+
+// stubCurrentlyActive replaces gpio.CurrentlyActive so tests never shell out to pinctrl.
+func stubCurrentlyActive(fn func(model.GPIOPin) bool) (restore func()) {
+	orig := gpio.CurrentlyActive
+	gpio.CurrentlyActive = fn
+	return func() { gpio.CurrentlyActive = orig }
+}
 
 func maintenanceTestCfg() *config.Config {
 	return &config.Config{
@@ -59,6 +69,7 @@ func newTestBoiler(name string, online bool, pin int) *model.Boiler {
 func TestRefreshSourcesNilSafety(t *testing.T) {
 	restore := OverrideEnvCfg(maintenanceTestCfg())
 	defer restore()
+	defer stubCurrentlyActive(func(model.GPIOPin) bool { return false })()
 
 	tests := []struct {
 		name          string
@@ -155,4 +166,176 @@ func TestRefreshSourcesNilSafety(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetHeatSourcesReturnsOfflineBoiler(t *testing.T) {
+	dbConn := setupTestDB(t)
+	defer dbConn.Close()
+	now := time.Now()
+	insertTestHeatPump(t, dbConn, "hp1", false, true, now, now)
+	insertTestHeatPump(t, dbConn, "hp2", false, false, now, now)
+	insertTestBoiler(t, dbConn, "boiler1", false, now)
+
+	sources := buffercontroller.GetHeatSources(dbConn)
+
+	// the offline boiler must still be visible so it can be forced off if running
+	if assert.NotNil(t, sources.Tertiary) {
+		assert.Equal(t, "boiler1", sources.Tertiary.Name)
+		assert.False(t, sources.Tertiary.Online)
+	}
+}
+
+func TestRefreshSourcesForcesOffMaintenanceSources(t *testing.T) {
+	restore := OverrideEnvCfg(maintenanceTestCfg())
+	defer restore()
+
+	origCanToggle := device.CanToggle
+	origDeactivateHP := device.DeactivateHeatPump
+	origDeactivateBoiler := device.DeactivateBoiler
+	origActivateHP := device.ActivateHeatPump
+	origActivateBoiler := device.ActivateBoiler
+	defer func() {
+		device.CanToggle = origCanToggle
+		device.DeactivateHeatPump = origDeactivateHP
+		device.DeactivateBoiler = origDeactivateBoiler
+		device.ActivateHeatPump = origActivateHP
+		device.ActivateBoiler = origActivateBoiler
+	}()
+
+	type result struct {
+		deactivated []string
+		activated   []string
+		canToggled  []string
+		sources     buffercontroller.HeatSources
+	}
+
+	run := func(t *testing.T, mode string, sources buffercontroller.HeatSources, activePins map[int]bool, canToggle bool) result {
+		var r result
+		defer stubCurrentlyActive(func(p model.GPIOPin) bool { return activePins[p.Number] })()
+		device.CanToggle = func(d *model.Device, _ time.Time) bool {
+			r.canToggled = append(r.canToggled, d.Name)
+			return canToggle
+		}
+		device.DeactivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { r.deactivated = append(r.deactivated, hp.Name) }
+		device.DeactivateBoiler = func(b *model.Boiler, _ *sql.DB) { r.deactivated = append(r.deactivated, b.Name) }
+		device.ActivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { r.activated = append(r.activated, hp.Name) }
+		device.ActivateBoiler = func(b *model.Boiler, _ *sql.DB) { r.activated = append(r.activated, b.Name) }
+
+		dbConn := setupTestDB(t)
+		defer dbConn.Close()
+		setTestSystemMode(t, dbConn, mode)
+
+		refresher := buffercontroller.SourceRefresher{Provider: &MockHeatSourcesProvider{HeatSources: sources}}
+		assert.NotPanics(t, func() { r.sources = refresher.RefreshSources(dbConn) })
+		return r
+	}
+
+	allModes := []string{"heating", "cooling", "off", "circulate"}
+
+	t.Run("all sources in maintenance and running are forced off in every mode", func(t *testing.T) {
+		for _, mode := range allModes {
+			t.Run(mode, func(t *testing.T) {
+				r := run(t, mode, buffercontroller.HeatSources{
+					Primary:   newTestHeatPump("hp1", false, true, 1),
+					Secondary: newTestHeatPump("hp2", false, false, 2),
+					Tertiary:  newTestBoiler("boiler1", false, 3),
+				}, map[int]bool{1: true, 2: true, 3: true}, true)
+
+				assert.ElementsMatch(t, []string{"hp1", "hp2", "boiler1"}, r.deactivated)
+				assert.Empty(t, r.activated)
+				assert.Nil(t, r.sources.Primary)
+				assert.Nil(t, r.sources.Secondary)
+				assert.Nil(t, r.sources.Tertiary)
+			})
+		}
+	})
+
+	t.Run("running maintenance sources are not forced off before min on time", func(t *testing.T) {
+		for _, mode := range allModes {
+			t.Run(mode, func(t *testing.T) {
+				r := run(t, mode, buffercontroller.HeatSources{
+					Primary:   newTestHeatPump("hp1", false, true, 1),
+					Secondary: newTestHeatPump("hp2", false, false, 2),
+					Tertiary:  newTestBoiler("boiler1", false, 3),
+				}, map[int]bool{1: true, 2: true, 3: true}, false)
+
+				assert.Empty(t, r.deactivated, "min on time must be honored before forcing off")
+				assert.ElementsMatch(t, []string{"hp1", "hp2", "boiler1"}, r.canToggled)
+				assert.Empty(t, r.activated)
+				assert.Nil(t, r.sources.Primary)
+				assert.Nil(t, r.sources.Secondary)
+				assert.Nil(t, r.sources.Tertiary)
+			})
+		}
+	})
+
+	t.Run("maintenance sources already off are left alone", func(t *testing.T) {
+		r := run(t, "heating", buffercontroller.HeatSources{
+			Primary:   newTestHeatPump("hp1", false, true, 1),
+			Secondary: newTestHeatPump("hp2", false, false, 2),
+			Tertiary:  newTestBoiler("boiler1", false, 3),
+		}, map[int]bool{}, true)
+
+		assert.Empty(t, r.deactivated, "an already-off source should not be re-deactivated")
+		assert.Empty(t, r.activated)
+	})
+
+	t.Run("online running sources are never forced off and keep their roles", func(t *testing.T) {
+		r := run(t, "heating", buffercontroller.HeatSources{
+			Primary:   newTestHeatPump("hp1", true, true, 1),
+			Secondary: newTestHeatPump("hp2", true, false, 2),
+			Tertiary:  newTestBoiler("boiler1", true, 3),
+		}, map[int]bool{1: true, 2: true, 3: true}, true)
+
+		assert.Empty(t, r.deactivated)
+		assert.Empty(t, r.activated)
+		if assert.NotNil(t, r.sources.Primary) {
+			assert.Equal(t, "hp1", r.sources.Primary.Name)
+		}
+		if assert.NotNil(t, r.sources.Secondary) {
+			assert.Equal(t, "hp2", r.sources.Secondary.Name)
+		}
+		if assert.NotNil(t, r.sources.Tertiary) {
+			assert.Equal(t, "boiler1", r.sources.Tertiary.Name)
+		}
+	})
+
+	t.Run("only the running maintenance pump is forced off; online pump is promoted", func(t *testing.T) {
+		r := run(t, "heating", buffercontroller.HeatSources{
+			Primary:   newTestHeatPump("hp1", false, true, 1),
+			Secondary: newTestHeatPump("hp2", true, false, 2),
+			Tertiary:  newTestBoiler("boiler1", true, 3),
+		}, map[int]bool{1: true, 2: true, 3: true}, true)
+
+		assert.Equal(t, []string{"hp1"}, r.deactivated)
+		if assert.NotNil(t, r.sources.Primary) {
+			assert.Equal(t, "hp2", r.sources.Primary.Name)
+		}
+		assert.Nil(t, r.sources.Secondary)
+		if assert.NotNil(t, r.sources.Tertiary) {
+			assert.Equal(t, "boiler1", r.sources.Tertiary.Name)
+		}
+	})
+
+	t.Run("running maintenance boiler is forced off in cooling mode", func(t *testing.T) {
+		r := run(t, "cooling", buffercontroller.HeatSources{
+			Primary:   newTestHeatPump("hp1", true, true, 1),
+			Secondary: newTestHeatPump("hp2", true, false, 2),
+			Tertiary:  newTestBoiler("boiler1", false, 3),
+		}, map[int]bool{3: true}, true)
+
+		assert.Equal(t, []string{"boiler1"}, r.deactivated)
+		assert.Nil(t, r.sources.Tertiary)
+	})
+
+	t.Run("offline boiler is never given the tertiary role in heating", func(t *testing.T) {
+		r := run(t, "heating", buffercontroller.HeatSources{
+			Primary:   newTestHeatPump("hp1", true, true, 1),
+			Secondary: newTestHeatPump("hp2", true, false, 2),
+			Tertiary:  newTestBoiler("boiler1", false, 3),
+		}, map[int]bool{}, true)
+
+		assert.Nil(t, r.sources.Tertiary)
+		assert.Empty(t, r.deactivated)
+	})
 }

@@ -327,6 +327,9 @@ func TestRefreshSourcesRotationCooling(t *testing.T) {
 }
 
 func TestRefreshSourcesHeatingNoHeatPumps(t *testing.T) {
+	// offline sources have their pins checked for maintenance enforcement; report all pins off
+	defer stubCurrentlyActive(func(model.GPIOPin) bool { return false })()
+
 	// Setup a dummy DB connection (in-memory, unused but needed for the signature)
 	dbConn := setupTestDB(t)
 	defer dbConn.Close()
@@ -387,6 +390,9 @@ func TestRefreshSourcesHeatingNoHeatPumps(t *testing.T) {
 }
 
 func TestRefreshSourcesCoolingNoHeatPumps(t *testing.T) {
+	// offline sources have their pins checked for maintenance enforcement; report all pins off
+	defer stubCurrentlyActive(func(model.GPIOPin) bool { return false })()
+
 	// Setup a dummy DB connection (in-memory, unused but needed for the signature)
 	dbConn := setupTestDB(t)
 	defer dbConn.Close()
@@ -445,6 +451,9 @@ func TestRefreshSourcesCoolingNoHeatPumps(t *testing.T) {
 }
 
 func TestRefreshSourcesOnePumpRotationCooling(t *testing.T) {
+	// offline sources have their pins checked for maintenance enforcement; report all pins off
+	defer stubCurrentlyActive(func(model.GPIOPin) bool { return false })()
+
 	// Setup a dummy DB connection (in-memory, unused but needed for the signature)
 	dbConn := setupTestDB(t)
 	defer dbConn.Close()
@@ -505,6 +514,9 @@ func TestRefreshSourcesOnePumpRotationCooling(t *testing.T) {
 }
 
 func TestRefreshSourcesOnePumpRotationHeating(t *testing.T) {
+	// offline sources have their pins checked for maintenance enforcement; report all pins off
+	defer stubCurrentlyActive(func(model.GPIOPin) bool { return false })()
+
 	// Setup a dummy DB connection (in-memory, unused but needed for the signature)
 	dbConn := setupTestDB(t)
 	defer dbConn.Close()

@@ -267,6 +267,9 @@ func (r *SourceRefresher) RefreshSources(dbConn *sql.DB) HeatSources {
 	now := time.Now()
 	sources := r.Provider.GetHeatSources(dbConn)
 
+	// Power down any source in maintenance mode before deciding roles, regardless of system mode.
+	deactivateOfflineSources(sources, dbConn)
+
 	primaryOnline := heatPumpOnline(sources.Primary)
 	secondaryOnline := heatPumpOnline(sources.Secondary)
 	tertiaryOnline := sources.Tertiary != nil && sources.Tertiary.Online
@@ -320,6 +323,35 @@ func (r *SourceRefresher) RefreshSources(dbConn *sql.DB) HeatSources {
 	}
 }
 
+// deactivateOfflineSources enforces maintenance mode for heat sources. A heat pump or boiler whose
+// Online flag is false must never be energized, so if its pin is currently active it is forced off
+// as soon as its minimum on time allows (device.CanToggle) - never before. Offline sources are
+// then left out of the returned roles by RefreshSources, so once off they are never re-energized.
+func deactivateOfflineSources(sources HeatSources, dbConn *sql.DB) {
+	for _, hp := range []*model.HeatPump{sources.Primary, sources.Secondary} {
+		if hp == nil || hp.Online || !gpio.CurrentlyActive(hp.Pin) {
+			continue
+		}
+		if !device.CanToggle(&hp.Device, time.Now()) {
+			log.Info().Str("device", hp.Name).Msg("Heat pump in maintenance mode is on - waiting for min on time before forcing off")
+			continue
+		}
+		log.Info().Str("device", hp.Name).Msg("Heat pump in maintenance mode - forcing off")
+		device.DeactivateHeatPump(hp, dbConn)
+	}
+
+	b := sources.Tertiary
+	if b == nil || b.Online || !gpio.CurrentlyActive(b.Pin) {
+		return
+	}
+	if !device.CanToggle(&b.Device, time.Now()) {
+		log.Info().Str("device", b.Name).Msg("Boiler in maintenance mode is on - waiting for min on time before forcing off")
+		return
+	}
+	log.Info().Str("device", b.Name).Msg("Boiler in maintenance mode - forcing off")
+	device.DeactivateBoiler(b, dbConn)
+}
+
 // heatPumpOnline reports whether a heat pump exists and is in service. A nil heat pump (e.g. no
 // secondary configured) is treated the same as one in maintenance mode.
 func heatPumpOnline(hp *model.HeatPump) bool {
@@ -359,7 +391,9 @@ var GetHeatSources = func(dbConn *sql.DB) HeatSources {
 		shutdown.ShutdownWithError(err, "Could not retrieve boilers from db")
 	}
 
-	if len(boilers) > 0 && boilers[0].Online {
+	// The boiler is returned even when offline so RefreshSources can force it off if it is still
+	// running; RefreshSources only assigns it the tertiary role when it is online.
+	if len(boilers) > 0 {
 		tertiary = &boilers[0]
 	}
 
