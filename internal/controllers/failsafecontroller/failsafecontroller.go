@@ -268,7 +268,10 @@ func activateZoneDistribution(dbConn *sql.DB, zoneID string, mode model.SystemMo
 	}
 
 	loop, err := db.GetRadiantLoopByID(dbConn, zoneID)
-	if err == nil && loop != nil && mode == model.ModeHeating {
+	if err == nil && loop != nil && !loop.Online {
+		// Radiant loop is in maintenance mode - never energize it, even for a failsafe.
+		log.Warn().Str("zone", zoneID).Str("device", loop.Name).Msg("Radiant loop in maintenance mode - skipping failsafe activation")
+	} else if err == nil && loop != nil && mode == model.ModeHeating {
 		if device.CanToggle(&loop.Device, time.Now()) {
 			log.Info().Str("zone", zoneID).Msg("Activating radiant loop for failsafe heating")
 			device.ActivateRadiantLoop(loop, dbConn)
