@@ -58,73 +58,81 @@ func RunBufferController(dbConn *sql.DB, tempService TemperatureService) {
 		time.Sleep(sleepDuration)
 
 		for {
-			// refresh current source list to handle rotations and maintenance drops
-			sources := refresher.RefreshSources(dbConn)
+			runBufferCycle(dbConn, tempService, &refresher, sensor.ID)
 
-			// get buffer tank temp
-			bufferTemp, valid := tempService.GetTemperature(sensor.ID)
-			if !valid {
-				log.Warn().Msg("No valid temperature reading available for buffer tank")
-				continue
-			}
-
-			datadog.Gauge("buffer_tank.temperature", bufferTemp, "component:sensor")
-
-			// get system mode
-			mode, err := db.GetSystemMode(dbConn)
-			if err != nil {
-				log.Error().Err(err).Msg("Could nor retrieve system mode from db")
-			}
-
-			if err := SetSystemMode(dbConn, mode); err != nil {
-				log.Error().Err(err).Msg("failed to set system mode pins correctly")
-			}
-
-			log.Info().
-				Str("mode", string(mode)).
-				Float64("buffer_temp", bufferTemp).
-				Msg("Evaluating buffer tank and heat sources")
-
-			// activate or deactivate heat sources if they should be and we can
-			if sources.Primary != nil {
-				EvaluateAndToggle(
-					"primary",
-					sources.Primary.Device,
-					gpio.CurrentlyActive(sources.Primary.Pin),
-					bufferTemp,
-					mode,
-					func() { device.ActivateHeatPump(sources.Primary, dbConn) },
-					func() { device.DeactivateHeatPump(sources.Primary, dbConn) },
-				)
-			}
-
-			if sources.Secondary != nil {
-				EvaluateAndToggle(
-					"secondary",
-					sources.Secondary.Device,
-					gpio.CurrentlyActive(sources.Secondary.Pin),
-					bufferTemp,
-					mode,
-					func() { device.ActivateHeatPump(sources.Secondary, dbConn) },
-					func() { device.DeactivateHeatPump(sources.Secondary, dbConn) },
-				)
-			}
-
-			if sources.Tertiary != nil {
-				EvaluateAndToggle(
-					"tertiary",
-					sources.Tertiary.Device,
-					gpio.CurrentlyActive(sources.Tertiary.Pin),
-					bufferTemp,
-					mode,
-					func() { device.ActivateBoiler(sources.Tertiary, dbConn) },
-					func() { device.DeactivateBoiler(sources.Tertiary, dbConn) },
-				)
-			}
-
+			// always wait the poll interval, including after an invalid buffer reading, so the loop never spins
 			time.Sleep(time.Duration(env.Cfg.PollIntervalSeconds) * time.Second)
 		}
 	}()
+}
+
+// runBufferCycle performs one buffer controller evaluation. Heat sources are refreshed (which also
+// forces off any source in maintenance mode) before the buffer temperature is checked, so
+// maintenance enforcement happens even when the buffer reading is invalid.
+func runBufferCycle(dbConn *sql.DB, tempService TemperatureService, refresher *SourceRefresher, sensorID string) {
+	// refresh current source list to handle rotations and maintenance drops
+	sources := refresher.RefreshSources(dbConn)
+
+	// get buffer tank temp
+	bufferTemp, valid := tempService.GetTemperature(sensorID)
+	if !valid {
+		log.Warn().Msg("No valid temperature reading available for buffer tank")
+		return
+	}
+
+	datadog.Gauge("buffer_tank.temperature", bufferTemp, "component:sensor")
+
+	// get system mode
+	mode, err := db.GetSystemMode(dbConn)
+	if err != nil {
+		log.Error().Err(err).Msg("Could nor retrieve system mode from db")
+	}
+
+	if err := SetSystemMode(dbConn, mode); err != nil {
+		log.Error().Err(err).Msg("failed to set system mode pins correctly")
+	}
+
+	log.Info().
+		Str("mode", string(mode)).
+		Float64("buffer_temp", bufferTemp).
+		Msg("Evaluating buffer tank and heat sources")
+
+	// activate or deactivate heat sources if they should be and we can
+	if sources.Primary != nil {
+		EvaluateAndToggle(
+			"primary",
+			sources.Primary.Device,
+			gpio.CurrentlyActive(sources.Primary.Pin),
+			bufferTemp,
+			mode,
+			func() { device.ActivateHeatPump(sources.Primary, dbConn) },
+			func() { device.DeactivateHeatPump(sources.Primary, dbConn) },
+		)
+	}
+
+	if sources.Secondary != nil {
+		EvaluateAndToggle(
+			"secondary",
+			sources.Secondary.Device,
+			gpio.CurrentlyActive(sources.Secondary.Pin),
+			bufferTemp,
+			mode,
+			func() { device.ActivateHeatPump(sources.Secondary, dbConn) },
+			func() { device.DeactivateHeatPump(sources.Secondary, dbConn) },
+		)
+	}
+
+	if sources.Tertiary != nil {
+		EvaluateAndToggle(
+			"tertiary",
+			sources.Tertiary.Device,
+			gpio.CurrentlyActive(sources.Tertiary.Pin),
+			bufferTemp,
+			mode,
+			func() { device.ActivateBoiler(sources.Tertiary, dbConn) },
+			func() { device.DeactivateBoiler(sources.Tertiary, dbConn) },
+		)
+	}
 }
 
 func EvaluateAndToggle(

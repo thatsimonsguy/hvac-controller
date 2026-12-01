@@ -1,0 +1,82 @@
+package buffercontroller
+
+import (
+	"database/sql"
+	"os"
+	"testing"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+	"github.com/stretchr/testify/assert"
+
+	"github.com/thatsimonsguy/hvac-controller/internal/config"
+	"github.com/thatsimonsguy/hvac-controller/internal/device"
+	"github.com/thatsimonsguy/hvac-controller/internal/env"
+	"github.com/thatsimonsguy/hvac-controller/internal/gpio"
+	"github.com/thatsimonsguy/hvac-controller/internal/model"
+)
+
+type invalidTempService struct{ calls int }
+
+func (s *invalidTempService) GetTemperature(string) (float64, bool) {
+	s.calls++
+	return 0, false
+}
+
+type fixedProvider struct{ sources HeatSources }
+
+func (p fixedProvider) GetHeatSources(*sql.DB) HeatSources { return p.sources }
+
+// With an invalid buffer reading the cycle must still enforce maintenance mode (forcing off a
+// running offline source) and then return without evaluating or energizing any source.
+func TestRunBufferCycleInvalidTempStillEnforcesMaintenance(t *testing.T) {
+	origCfg := env.Cfg
+	origCurrentlyActive := gpio.CurrentlyActive
+	origCanToggle := device.CanToggle
+	origDeactivateHP := device.DeactivateHeatPump
+	origDeactivateBoiler := device.DeactivateBoiler
+	origActivateHP := device.ActivateHeatPump
+	origActivateBoiler := device.ActivateBoiler
+	defer func() {
+		env.Cfg = origCfg
+		gpio.CurrentlyActive = origCurrentlyActive
+		device.CanToggle = origCanToggle
+		device.DeactivateHeatPump = origDeactivateHP
+		device.DeactivateBoiler = origDeactivateBoiler
+		device.ActivateHeatPump = origActivateHP
+		device.ActivateBoiler = origActivateBoiler
+	}()
+
+	env.Cfg = &config.Config{RoleRotationMinutes: 10, PollIntervalSeconds: 10}
+
+	dbConn, err := sql.Open("sqlite3", ":memory:")
+	assert.NoError(t, err)
+	defer dbConn.Close()
+	schema, err := os.ReadFile("../../../db/schema.sql")
+	assert.NoError(t, err)
+	_, err = dbConn.Exec(string(schema))
+	assert.NoError(t, err)
+	_, err = dbConn.Exec(`INSERT INTO system (id, system_mode) VALUES (1, 'heating')`)
+	assert.NoError(t, err)
+
+	var deactivated, activated []string
+	gpio.CurrentlyActive = func(model.GPIOPin) bool { return true }
+	device.CanToggle = func(*model.Device, time.Time) bool { return true }
+	device.DeactivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { deactivated = append(deactivated, hp.Name) }
+	device.DeactivateBoiler = func(b *model.Boiler, _ *sql.DB) { deactivated = append(deactivated, b.Name) }
+	device.ActivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { activated = append(activated, hp.Name) }
+	device.ActivateBoiler = func(b *model.Boiler, _ *sql.DB) { activated = append(activated, b.Name) }
+
+	refresher := &SourceRefresher{Provider: fixedProvider{sources: HeatSources{
+		Primary:   &model.HeatPump{Device: model.Device{Name: "hp1", Online: false}, IsPrimary: true, LastRotated: time.Now()},
+		Secondary: &model.HeatPump{Device: model.Device{Name: "hp2", Online: true}, LastRotated: time.Now()},
+		Tertiary:  &model.Boiler{Device: model.Device{Name: "boiler1", Online: false}},
+	}}}
+	temps := &invalidTempService{}
+
+	assert.NotPanics(t, func() { runBufferCycle(dbConn, temps, refresher, "buffer_tank") })
+
+	assert.Equal(t, 1, temps.calls)
+	assert.ElementsMatch(t, []string{"hp1", "boiler1"}, deactivated, "maintenance sources are forced off even with an invalid buffer reading")
+	assert.Empty(t, activated, "nothing is energized without a valid buffer reading")
+}
