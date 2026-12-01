@@ -10,6 +10,23 @@ import (
 	"github.com/thatsimonsguy/hvac-controller/internal/model"
 )
 
+// FailsafeIgnoredZones lists zones the failsafe controller does not protect (it never triggers or
+// blocks a system override). It lives here rather than in failsafecontroller so config validation
+// can apply the failsafe-compatibility check to non-ignored zones without an import cycle.
+var FailsafeIgnoredZones = []string{
+	"garage",
+}
+
+// IsFailsafeIgnoredZone reports whether zoneID is excluded from failsafe evaluation.
+func IsFailsafeIgnoredZone(zoneID string) bool {
+	for _, ignored := range FailsafeIgnoredZones {
+		if zoneID == ignored {
+			return true
+		}
+	}
+	return false
+}
+
 type GPIO map[string]*model.GPIOPin
 type Sensors map[string]string // e.g. "garage_temp" => "28-xxxxxx"
 
@@ -160,6 +177,26 @@ func parseLogLevel(level string) zerolog.Level {
 	}
 }
 
+// ZoneSetpointLimits returns the allowed setpoint range for a zone: its own min_temp / max_temp
+// from config.json when set, otherwise the global zone_min_temp / zone_max_temp. Zones not present
+// in config get the global range.
+func (cfg *Config) ZoneSetpointLimits(zoneID string) (float64, float64) {
+	min, max := cfg.ZoneMinTemp, cfg.ZoneMaxTemp
+	for _, z := range cfg.Zones {
+		if z.ID != zoneID {
+			continue
+		}
+		if z.MinTemp != nil {
+			min = *z.MinTemp
+		}
+		if z.MaxTemp != nil {
+			max = *z.MaxTemp
+		}
+		break
+	}
+	return min, max
+}
+
 func (cfg *Config) validate() {
 	// Validate unique zone IDs
 	zoneIDs := make(map[string]bool)
@@ -208,5 +245,28 @@ func (cfg *Config) validate() {
 	}
 	for _, rf := range cfg.DeviceConfig.RadiantFloorLoops.Devices {
 		check(rf.Pin, rf.Name+".pin")
+	}
+	// Validate per-zone setpoint limits. A zone the failsafe protects must not be able to hold a
+	// setpoint that would trip (or never clear) a failsafe override, so its range has to sit
+	// inside the failsafe band narrowed by the clear spread on both ends.
+	for _, z := range cfg.Zones {
+		min, max := cfg.ZoneSetpointLimits(z.ID)
+		if min >= max {
+			panic(fmt.Sprintf("Zone %s setpoint limits invalid: min_temp %.1f must be less than max_temp %.1f", z.ID, min, max))
+		}
+		if z.Setpoint < min || z.Setpoint > max {
+			panic(fmt.Sprintf("Zone %s setpoint %.1f is outside its range %.1f-%.1f", z.ID, z.Setpoint, min, max))
+		}
+		if IsFailsafeIgnoredZone(z.ID) {
+			continue
+		}
+		safeMin := cfg.SystemOverrideMinTemp + cfg.Spread
+		safeMax := cfg.SystemOverrideMaxTemp - cfg.Spread
+		if min < safeMin {
+			panic(fmt.Sprintf("Zone %s min_temp %.1f is below the failsafe-safe minimum %.1f (system_override_min_temp + spread)", z.ID, min, safeMin))
+		}
+		if max > safeMax {
+			panic(fmt.Sprintf("Zone %s max_temp %.1f is above the failsafe-safe maximum %.1f (system_override_max_temp - spread)", z.ID, max, safeMax))
+		}
 	}
 }

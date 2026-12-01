@@ -38,6 +38,8 @@ type ZoneResponse struct {
 	Mode         string   `json:"mode"`
 	CurrentTemp  float64  `json:"current_temp"`
 	Capabilities []string `json:"capabilities"`
+	MinSetpoint  float64  `json:"min_setpoint"`
+	MaxSetpoint  float64  `json:"max_setpoint"`
 }
 
 type ZoneSetpointRequest struct {
@@ -218,6 +220,7 @@ func (s *Server) getZones(w http.ResponseWriter, r *http.Request) {
 	var response []ZoneResponse
 	for _, zone := range zones {
 		temp, _ := s.tempService.GetTemperature(zone.Sensor.ID)
+		minSetpoint, maxSetpoint := s.config.ZoneSetpointLimits(zone.ID)
 		response = append(response, ZoneResponse{
 			ID:           zone.ID,
 			Label:        zone.Label,
@@ -225,6 +228,8 @@ func (s *Server) getZones(w http.ResponseWriter, r *http.Request) {
 			Mode:         string(zone.Mode),
 			CurrentTemp:  temp,
 			Capabilities: zone.Capabilities,
+			MinSetpoint:  minSetpoint,
+			MaxSetpoint:  maxSetpoint,
 		})
 	}
 	
@@ -244,6 +249,7 @@ func (s *Server) getZone(w http.ResponseWriter, r *http.Request, zoneID string) 
 	}
 	
 	temp, _ := s.tempService.GetTemperature(zone.Sensor.ID)
+	minSetpoint, maxSetpoint := s.config.ZoneSetpointLimits(zone.ID)
 	response := ZoneResponse{
 		ID:           zone.ID,
 		Label:        zone.Label,
@@ -251,6 +257,8 @@ func (s *Server) getZone(w http.ResponseWriter, r *http.Request, zoneID string) 
 		Mode:         string(zone.Mode),
 		CurrentTemp:  temp,
 		Capabilities: zone.Capabilities,
+		MinSetpoint:  minSetpoint,
+		MaxSetpoint:  maxSetpoint,
 	}
 	
 	s.writeJSON(w, http.StatusOK, response)
@@ -297,9 +305,10 @@ func (s *Server) setZoneSetpoint(w http.ResponseWriter, r *http.Request, zoneID 
 		return
 	}
 	
-	// Validate setpoint range using config values
-	if req.Setpoint < s.config.ZoneMinTemp || req.Setpoint > s.config.ZoneMaxTemp {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid setpoint. Must be between %.1f°F and %.1f°F", s.config.ZoneMinTemp, s.config.ZoneMaxTemp))
+	// Validate setpoint range using the zone's configured limits (global limits when not set per zone)
+	minSetpoint, maxSetpoint := s.config.ZoneSetpointLimits(zoneID)
+	if req.Setpoint < minSetpoint || req.Setpoint > maxSetpoint {
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid setpoint. Must be between %.1f°F and %.1f°F", minSetpoint, maxSetpoint))
 		return
 	}
 	

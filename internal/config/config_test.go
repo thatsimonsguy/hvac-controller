@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"os"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -74,4 +76,122 @@ func TestConfigValidate_GPIOConflict(t *testing.T) {
 		"GPIO pin conflict: temp_sensor_bus_gpio and main_power_gpio both use pin 4",
 		func() { cfg.validate() },
 	)
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+// validZoneLimitsConfig mirrors the shipping thresholds: global 60-85, failsafe 50/90, spread 5.
+func validZoneLimitsConfig() *Config {
+	return &Config{
+		TempSensorBusGPIO:     4,
+		MainPowerGPIO:         25,
+		ZoneMinTemp:           60,
+		ZoneMaxTemp:           85,
+		SystemOverrideMinTemp: 50,
+		SystemOverrideMaxTemp: 90,
+		Spread:                5,
+		Zones: []model.Zone{
+			{ID: "main_floor", Setpoint: 70},
+			{ID: "garage", Setpoint: 55, MinTemp: floatPtr(50), MaxTemp: floatPtr(70)},
+		},
+	}
+}
+
+func TestZoneSetpointLimits(t *testing.T) {
+	cfg := validZoneLimitsConfig()
+	cfg.Zones = append(cfg.Zones, model.Zone{ID: "partial", Setpoint: 70, MaxTemp: floatPtr(75)})
+
+	tests := []struct {
+		zoneID  string
+		wantMin float64
+		wantMax float64
+	}{
+		{"main_floor", 60, 85}, // no per-zone limits: global
+		{"garage", 50, 70},     // both per-zone
+		{"partial", 60, 75},    // min falls back to global, max per-zone
+		{"unknown", 60, 85},    // not in config: global
+	}
+	for _, tt := range tests {
+		t.Run(tt.zoneID, func(t *testing.T) {
+			min, max := cfg.ZoneSetpointLimits(tt.zoneID)
+			assert.Equal(t, tt.wantMin, min)
+			assert.Equal(t, tt.wantMax, max)
+		})
+	}
+}
+
+func TestConfigValidate_ZoneLimitsValid(t *testing.T) {
+	cfg := validZoneLimitsConfig()
+	// garage is ignored by the failsafe, so its 50 minimum (below 50+5) is allowed
+	assert.NotPanics(t, func() { cfg.validate() })
+}
+
+func TestConfigValidate_ZoneLimitsInvalid(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(cfg *Config)
+		panic  string
+	}{
+		{
+			"min not below max",
+			func(cfg *Config) { cfg.Zones[1].MinTemp = floatPtr(70) },
+			"Zone garage setpoint limits invalid: min_temp 70.0 must be less than max_temp 70.0",
+		},
+		{
+			"setpoint below zone range",
+			func(cfg *Config) { cfg.Zones[1].Setpoint = 45 },
+			"Zone garage setpoint 45.0 is outside its range 50.0-70.0",
+		},
+		{
+			"setpoint above global range",
+			func(cfg *Config) { cfg.Zones[0].Setpoint = 90 },
+			"Zone main_floor setpoint 90.0 is outside its range 60.0-85.0",
+		},
+		{
+			"non-ignored zone min inside failsafe clear band",
+			func(cfg *Config) { cfg.Zones[0].MinTemp = floatPtr(54) },
+			"Zone main_floor min_temp 54.0 is below the failsafe-safe minimum 55.0 (system_override_min_temp + spread)",
+		},
+		{
+			"non-ignored zone max inside failsafe clear band",
+			func(cfg *Config) { cfg.Zones[0].MaxTemp = floatPtr(86) },
+			"Zone main_floor max_temp 86.0 is above the failsafe-safe maximum 85.0 (system_override_max_temp - spread)",
+		},
+		{
+			"global limits outside failsafe band apply to zones without overrides",
+			func(cfg *Config) { cfg.ZoneMinTemp = 50 },
+			"Zone main_floor min_temp 50.0 is below the failsafe-safe minimum 55.0 (system_override_min_temp + spread)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validZoneLimitsConfig()
+			tt.mutate(cfg)
+			assert.PanicsWithValue(t, tt.panic, func() { cfg.validate() })
+		})
+	}
+}
+
+// The shipping config.json must pass validation, including per-zone setpoint limits.
+func TestShippingConfigValidates(t *testing.T) {
+	f, err := os.Open("../../config.json")
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer f.Close()
+
+	var cfg Config
+	if !assert.NoError(t, json.NewDecoder(f).Decode(&cfg)) {
+		return
+	}
+	assert.NotPanics(t, func() { cfg.validate() })
+
+	min, max := cfg.ZoneSetpointLimits("garage")
+	assert.Equal(t, 50.0, min)
+	assert.Equal(t, 70.0, max)
+	min, max = cfg.ZoneSetpointLimits("main_floor")
+	assert.Equal(t, 60.0, min)
+	assert.Equal(t, 85.0, max)
+	assert.True(t, IsFailsafeIgnoredZone("garage"))
+	assert.False(t, IsFailsafeIgnoredZone("main_floor"))
 }

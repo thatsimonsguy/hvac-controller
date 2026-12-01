@@ -64,6 +64,8 @@
       "id": "garage",
       "label": "Garage",
       "setpoint": 55,
+      "min_temp": 50,
+      "max_temp": 70,
       "capabilities": [
         "heating"
       ],

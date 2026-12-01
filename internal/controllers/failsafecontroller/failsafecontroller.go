@@ -7,14 +7,15 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/thatsimonsguy/hvac-controller/db"
+	"github.com/thatsimonsguy/hvac-controller/internal/config"
 	"github.com/thatsimonsguy/hvac-controller/internal/device"
 	"github.com/thatsimonsguy/hvac-controller/internal/env"
 	"github.com/thatsimonsguy/hvac-controller/internal/model"
 )
 
-var ignoredZones = []string{
-	"garage",
-}
+// ignoredZones is defined in config so startup validation can check non-ignored zones' setpoint
+// limits against the failsafe thresholds.
+var ignoredZones = config.FailsafeIgnoredZones
 
 func isZoneIgnored(zoneID string) bool {
 	for _, ignored := range ignoredZones {

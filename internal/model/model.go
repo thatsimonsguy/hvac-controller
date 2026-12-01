@@ -18,6 +18,10 @@ type Zone struct {
 	Capabilities []string `json:"capabilities"` // e.g. ["heating", "cooling"]
 	Sensor       Sensor   `json:"sensor"`
 	Mode         SystemMode
+	// Optional per-zone setpoint limits from config.json; nil falls back to the global
+	// zone_min_temp / zone_max_temp. Not persisted in the DB - resolve via config.ZoneSetpointLimits.
+	MinTemp *float64 `json:"min_temp,omitempty"`
+	MaxTemp *float64 `json:"max_temp,omitempty"`
 }
 
 type Device struct {

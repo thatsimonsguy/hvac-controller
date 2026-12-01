@@ -529,3 +529,99 @@ func TestIsValidSystemMode(t *testing.T) {
 		})
 	}
 }
+func setupZoneLimitsTestServer(t *testing.T) (*Server, *sql.DB) {
+	database := setupTestDB(t)
+	min, max := 50.0, 70.0
+	cfg := &config.Config{
+		PollIntervalSeconds: 30,
+		ZoneMinTemp:         60.0,
+		ZoneMaxTemp:         85.0,
+		Zones: []model.Zone{
+			{ID: "zone2", MinTemp: &min, MaxTemp: &max}, // per-zone limits, like the garage
+		},
+	}
+	tempService := temperature.NewServiceForTest(database, cfg.PollIntervalSeconds, &temperature.TestDeps{})
+	return NewServer(database, tempService, cfg), database
+}
+
+func TestSetZoneSetpointPerZoneLimits(t *testing.T) {
+	server, database := setupZoneLimitsTestServer(t)
+	defer database.Close()
+
+	tests := []struct {
+		name           string
+		zoneID         string
+		setpoint       float64
+		expectedStatus int
+		expectedError  string
+	}{
+		{"per-zone: below global min but inside zone range", "zone2", 55.0, http.StatusOK, ""},
+		{"per-zone: at zone min", "zone2", 50.0, http.StatusOK, ""},
+		{"per-zone: at zone max", "zone2", 70.0, http.StatusOK, ""},
+		{"per-zone: below zone min", "zone2", 49.5, http.StatusBadRequest, "Invalid setpoint. Must be between 50.0°F and 70.0°F"},
+		{"per-zone: above zone max though inside global", "zone2", 72.0, http.StatusBadRequest, "Invalid setpoint. Must be between 50.0°F and 70.0°F"},
+		{"global: zone without limits rejects 55", "zone1", 55.0, http.StatusBadRequest, "Invalid setpoint. Must be between 60.0°F and 85.0°F"},
+		{"global: zone without limits accepts 72", "zone1", 72.0, http.StatusOK, ""},
+		{"unknown zone uses global range then 404s", "nonexistent", 72.0, http.StatusNotFound, "Zone not found"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reqJSON, _ := json.Marshal(ZoneSetpointRequest{Setpoint: tt.setpoint})
+			req := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/zones/%s/setpoint", tt.zoneID), bytes.NewBuffer(reqJSON))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+
+			server.handleZoneOperations(w, req)
+
+			assert.Equal(t, tt.expectedStatus, w.Code)
+			if tt.expectedStatus == http.StatusOK {
+				zone, err := db.GetZoneByID(database, tt.zoneID)
+				require.NoError(t, err)
+				assert.Equal(t, tt.setpoint, zone.Setpoint)
+			} else {
+				var response ErrorResponse
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedError, response.Error)
+			}
+		})
+	}
+}
+
+func TestZoneResponsesIncludeSetpointLimits(t *testing.T) {
+	server, database := setupZoneLimitsTestServer(t)
+	defer database.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/zones", nil)
+	w := httptest.NewRecorder()
+	server.handleZones(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var zones []map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &zones))
+	require.Len(t, zones, 2)
+	// existing fields are still present alongside the new ones
+	for _, z := range zones {
+		for _, key := range []string{"id", "label", "setpoint", "mode", "current_temp", "capabilities", "min_setpoint", "max_setpoint"} {
+			assert.Contains(t, z, key)
+		}
+	}
+	assert.Equal(t, "zone1", zones[0]["id"])
+	assert.Equal(t, 60.0, zones[0]["min_setpoint"])
+	assert.Equal(t, 85.0, zones[0]["max_setpoint"])
+	assert.Equal(t, "zone2", zones[1]["id"])
+	assert.Equal(t, 50.0, zones[1]["min_setpoint"])
+	assert.Equal(t, 70.0, zones[1]["max_setpoint"])
+
+	req = httptest.NewRequest(http.MethodGet, "/api/zones/zone2", nil)
+	w = httptest.NewRecorder()
+	server.handleZoneOperations(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var zone ZoneResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &zone))
+	assert.Equal(t, "zone2", zone.ID)
+	assert.Equal(t, 68.0, zone.Setpoint)
+	assert.Equal(t, 50.0, zone.MinSetpoint)
+	assert.Equal(t, 70.0, zone.MaxSetpoint)
+}
