@@ -267,13 +267,17 @@ func (r *SourceRefresher) RefreshSources(dbConn *sql.DB) HeatSources {
 	now := time.Now()
 	sources := r.Provider.GetHeatSources(dbConn)
 
-	offlineCool := !sources.Primary.Online && !sources.Secondary.Online && mode == model.ModeCooling
-	offlineHeat := !sources.Primary.Online && !sources.Secondary.Online && !sources.Tertiary.Online
+	primaryOnline := heatPumpOnline(sources.Primary)
+	secondaryOnline := heatPumpOnline(sources.Secondary)
+	tertiaryOnline := sources.Tertiary != nil && sources.Tertiary.Online
+
+	offlineCool := !primaryOnline && !secondaryOnline && mode == model.ModeCooling
+	offlineHeat := !primaryOnline && !secondaryOnline && !tertiaryOnline
 	if offlineCool || offlineHeat {
 		log.Warn().Msg("No eligible heat sources are online.")
 	}
 
-	if sources.Primary.Online && sources.Secondary.Online {
+	if primaryOnline && secondaryOnline {
 		if now.Sub(sources.Primary.LastRotated) > time.Duration(env.Cfg.RoleRotationMinutes)*time.Minute {
 			log.Info().Msgf("Rotating heat pump primary from %s to %s", sources.Primary.Name, sources.Secondary.Name)
 			newPrimary = sources.Secondary
@@ -289,8 +293,8 @@ func (r *SourceRefresher) RefreshSources(dbConn *sql.DB) HeatSources {
 		}
 	}
 
-	if sources.Primary.Online != sources.Secondary.Online {
-		if sources.Primary.Online {
+	if primaryOnline != secondaryOnline {
+		if primaryOnline {
 			newPrimary = sources.Primary
 		} else {
 			newPrimary = sources.Secondary
@@ -298,12 +302,12 @@ func (r *SourceRefresher) RefreshSources(dbConn *sql.DB) HeatSources {
 		newSecondary = nil
 	}
 
-	if !sources.Primary.Online && !sources.Secondary.Online {
+	if !primaryOnline && !secondaryOnline {
 		newPrimary = nil
 		newSecondary = nil
 	}
 
-	if mode == model.ModeCooling || sources.Tertiary == nil || !sources.Tertiary.Online {
+	if mode == model.ModeCooling || !tertiaryOnline {
 		newTertiary = nil
 	} else {
 		newTertiary = sources.Tertiary
@@ -314,6 +318,12 @@ func (r *SourceRefresher) RefreshSources(dbConn *sql.DB) HeatSources {
 		Secondary: newSecondary,
 		Tertiary:  newTertiary,
 	}
+}
+
+// heatPumpOnline reports whether a heat pump exists and is in service. A nil heat pump (e.g. no
+// secondary configured) is treated the same as one in maintenance mode.
+func heatPumpOnline(hp *model.HeatPump) bool {
+	return hp != nil && hp.Online
 }
 
 var GetHeatSources = func(dbConn *sql.DB) HeatSources {
