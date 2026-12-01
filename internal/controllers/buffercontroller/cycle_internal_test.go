@@ -80,3 +80,70 @@ func TestRunBufferCycleInvalidTempStillEnforcesMaintenance(t *testing.T) {
 	assert.ElementsMatch(t, []string{"hp1", "boiler1"}, deactivated, "maintenance sources are forced off even with an invalid buffer reading")
 	assert.Empty(t, activated, "nothing is energized without a valid buffer reading")
 }
+
+type fixedTempService struct{ temp float64 }
+
+func (s fixedTempService) GetTemperature(string) (float64, bool) { return s.temp, true }
+
+// A full cycle in cooling mode with an online boiler still running (e.g. left on from heating) must
+// turn the boiler off and never energize it, and must not reach GetThreshold for "tertiary" in
+// cooling (which would shut the controller down).
+func TestRunBufferCycleCoolingForcesOffRunningBoiler(t *testing.T) {
+	origCfg := env.Cfg
+	origCurrentlyActive := gpio.CurrentlyActive
+	origCanToggle := device.CanToggle
+	origDeactivateHP := device.DeactivateHeatPump
+	origDeactivateBoiler := device.DeactivateBoiler
+	origActivateHP := device.ActivateHeatPump
+	origActivateBoiler := device.ActivateBoiler
+	defer func() {
+		env.Cfg = origCfg
+		gpio.CurrentlyActive = origCurrentlyActive
+		device.CanToggle = origCanToggle
+		device.DeactivateHeatPump = origDeactivateHP
+		device.DeactivateBoiler = origDeactivateBoiler
+		device.ActivateHeatPump = origActivateHP
+		device.ActivateBoiler = origActivateBoiler
+	}()
+
+	env.Cfg = &config.Config{
+		HeatingThreshold:    60.0,
+		CoolingThreshold:    75.0,
+		Spread:              2.0,
+		SecondaryMargin:     1.0,
+		TertiaryMargin:      2.0,
+		RoleRotationMinutes: 10,
+		PollIntervalSeconds: 10,
+	}
+
+	dbConn, err := sql.Open("sqlite3", ":memory:")
+	assert.NoError(t, err)
+	defer dbConn.Close()
+	schema, err := os.ReadFile("../../../db/schema.sql")
+	assert.NoError(t, err)
+	_, err = dbConn.Exec(string(schema))
+	assert.NoError(t, err)
+	_, err = dbConn.Exec(`INSERT INTO system (id, system_mode) VALUES (1, 'cooling')`)
+	assert.NoError(t, err)
+
+	var deactivated, activated []string
+	// heat pumps off, boiler (pin 3) on
+	gpio.CurrentlyActive = func(p model.GPIOPin) bool { return p.Number == 3 }
+	device.CanToggle = func(*model.Device, time.Time) bool { return true }
+	device.DeactivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { deactivated = append(deactivated, hp.Name) }
+	device.DeactivateBoiler = func(b *model.Boiler, _ *sql.DB) { deactivated = append(deactivated, b.Name) }
+	device.ActivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { activated = append(activated, hp.Name) }
+	device.ActivateBoiler = func(b *model.Boiler, _ *sql.DB) { activated = append(activated, b.Name) }
+
+	refresher := &SourceRefresher{Provider: fixedProvider{sources: HeatSources{
+		Primary:   &model.HeatPump{Device: model.Device{Name: "hp1", Online: true, Pin: model.GPIOPin{Number: 1}}, IsPrimary: true, LastRotated: time.Now()},
+		Secondary: &model.HeatPump{Device: model.Device{Name: "hp2", Online: true, Pin: model.GPIOPin{Number: 2}}, LastRotated: time.Now()},
+		Tertiary:  &model.Boiler{Device: model.Device{Name: "boiler1", Online: true, Pin: model.GPIOPin{Number: 3}}},
+	}}}
+
+	// 70F: below the cooling threshold, so no heat pump should be switched either way
+	assert.NotPanics(t, func() { runBufferCycle(dbConn, fixedTempService{temp: 70}, refresher, "buffer_tank") })
+
+	assert.Equal(t, []string{"boiler1"}, deactivated, "running boiler is turned off in cooling mode")
+	assert.Empty(t, activated, "nothing is energized; the boiler never is in cooling")
+}

@@ -339,3 +339,98 @@ func TestRefreshSourcesForcesOffMaintenanceSources(t *testing.T) {
 		assert.Empty(t, r.deactivated)
 	})
 }
+
+// In cooling mode the boiler has no role, so an online boiler still running from heating must be
+// forced off by RefreshSources (after its min on time) and must never be energized.
+func TestRefreshSourcesForcesOffBoilerInCooling(t *testing.T) {
+	restore := OverrideEnvCfg(maintenanceTestCfg())
+	defer restore()
+
+	origCanToggle := device.CanToggle
+	origDeactivateHP := device.DeactivateHeatPump
+	origDeactivateBoiler := device.DeactivateBoiler
+	origActivateHP := device.ActivateHeatPump
+	origActivateBoiler := device.ActivateBoiler
+	defer func() {
+		device.CanToggle = origCanToggle
+		device.DeactivateHeatPump = origDeactivateHP
+		device.DeactivateBoiler = origDeactivateBoiler
+		device.ActivateHeatPump = origActivateHP
+		device.ActivateBoiler = origActivateBoiler
+	}()
+
+	type result struct {
+		deactivated []string
+		activated   []string
+		canToggled  []string
+		sources     buffercontroller.HeatSources
+	}
+
+	run := func(t *testing.T, mode string, boilerActive bool, canToggle bool) result {
+		var r result
+		defer stubCurrentlyActive(func(p model.GPIOPin) bool { return p.Number == 3 && boilerActive })()
+		device.CanToggle = func(d *model.Device, _ time.Time) bool {
+			r.canToggled = append(r.canToggled, d.Name)
+			return canToggle
+		}
+		device.DeactivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { r.deactivated = append(r.deactivated, hp.Name) }
+		device.DeactivateBoiler = func(b *model.Boiler, _ *sql.DB) { r.deactivated = append(r.deactivated, b.Name) }
+		device.ActivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { r.activated = append(r.activated, hp.Name) }
+		device.ActivateBoiler = func(b *model.Boiler, _ *sql.DB) { r.activated = append(r.activated, b.Name) }
+
+		dbConn := setupTestDB(t)
+		defer dbConn.Close()
+		setTestSystemMode(t, dbConn, mode)
+
+		refresher := buffercontroller.SourceRefresher{Provider: &MockHeatSourcesProvider{HeatSources: buffercontroller.HeatSources{
+			Primary:   newTestHeatPump("hp1", true, true, 1),
+			Secondary: newTestHeatPump("hp2", true, false, 2),
+			Tertiary:  newTestBoiler("boiler1", true, 3),
+		}}}
+		assert.NotPanics(t, func() { r.sources = refresher.RefreshSources(dbConn) })
+		return r
+	}
+
+	t.Run("online running boiler is forced off in cooling once min on time allows", func(t *testing.T) {
+		r := run(t, "cooling", true, true)
+
+		assert.Equal(t, []string{"boiler1"}, r.deactivated)
+		assert.Equal(t, []string{"boiler1"}, r.canToggled)
+		assert.Empty(t, r.activated)
+		assert.Nil(t, r.sources.Tertiary, "roles are unchanged: no tertiary in cooling")
+	})
+
+	t.Run("online running boiler is left on in cooling until min on time allows", func(t *testing.T) {
+		r := run(t, "cooling", true, false)
+
+		assert.Empty(t, r.deactivated, "min on time must be honored before forcing off")
+		assert.Equal(t, []string{"boiler1"}, r.canToggled)
+		assert.Empty(t, r.activated)
+		assert.Nil(t, r.sources.Tertiary)
+	})
+
+	t.Run("online boiler already off in cooling is untouched and not activated", func(t *testing.T) {
+		r := run(t, "cooling", false, true)
+
+		assert.Empty(t, r.deactivated)
+		assert.Empty(t, r.activated)
+		assert.Empty(t, r.canToggled)
+		assert.Nil(t, r.sources.Tertiary)
+	})
+
+	t.Run("online running boiler is not forced off by RefreshSources outside cooling", func(t *testing.T) {
+		// heating: normal threshold logic owns it; off/circulate: EvaluateAndToggle turns it off.
+		for _, mode := range []string{"heating", "off", "circulate"} {
+			t.Run(mode, func(t *testing.T) {
+				r := run(t, mode, true, true)
+
+				assert.Empty(t, r.deactivated)
+				assert.Empty(t, r.activated)
+				assert.Empty(t, r.canToggled)
+				if assert.NotNil(t, r.sources.Tertiary, "boiler keeps the tertiary role") {
+					assert.Equal(t, "boiler1", r.sources.Tertiary.Name)
+				}
+			})
+		}
+	})
+}

@@ -266,6 +266,9 @@ func TestRefreshSourcesRotationHeating(t *testing.T) {
 }
 
 func TestRefreshSourcesRotationCooling(t *testing.T) {
+	// an online boiler has its pin checked in cooling mode (it must be off); report all pins off
+	defer stubCurrentlyActive(func(model.GPIOPin) bool { return false })()
+
 	// Setup a dummy DB connection (in-memory, unused but needed for the signature)
 	dbConn := setupTestDB(t)
 	defer dbConn.Close()

@@ -278,6 +278,10 @@ func (r *SourceRefresher) RefreshSources(dbConn *sql.DB) HeatSources {
 	// Power down any source in maintenance mode before deciding roles, regardless of system mode.
 	deactivateOfflineSources(sources, dbConn)
 
+	// The boiler has no role in cooling mode, so a boiler left running from heating would never be
+	// evaluated again. Power it down here instead.
+	deactivateBoilerInCooling(sources.Tertiary, mode, dbConn)
+
 	primaryOnline := heatPumpOnline(sources.Primary)
 	secondaryOnline := heatPumpOnline(sources.Secondary)
 	tertiaryOnline := sources.Tertiary != nil && sources.Tertiary.Online
@@ -357,6 +361,24 @@ func deactivateOfflineSources(sources HeatSources, dbConn *sql.DB) {
 		return
 	}
 	log.Info().Str("device", b.Name).Msg("Boiler in maintenance mode - forcing off")
+	device.DeactivateBoiler(b, dbConn)
+}
+
+// deactivateBoilerInCooling enforces that the boiler never runs in cooling mode. RefreshSources
+// leaves the boiler out of the returned roles in cooling, so runBufferCycle never evaluates it; if
+// its pin is still active (e.g. it fired in heating and the mode was then switched to cooling) it is
+// forced off here as soon as its minimum on time allows (device.CanToggle) - never before. It never
+// activates the boiler and never calls GetThreshold. Offline boilers are handled by
+// deactivateOfflineSources.
+func deactivateBoilerInCooling(b *model.Boiler, mode model.SystemMode, dbConn *sql.DB) {
+	if mode != model.ModeCooling || b == nil || !b.Online || !gpio.CurrentlyActive(b.Pin) {
+		return
+	}
+	if !device.CanToggle(&b.Device, time.Now()) {
+		log.Info().Str("device", b.Name).Msg("Boiler is on in cooling mode - waiting for min on time before forcing off")
+		return
+	}
+	log.Info().Str("device", b.Name).Msg("Boiler is on in cooling mode - forcing off")
 	device.DeactivateBoiler(b, dbConn)
 }
 
