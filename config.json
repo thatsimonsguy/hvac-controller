@@ -11,7 +11,10 @@
   "dd_tags": [
     "host:hvac-controller-pi"
   ],
-  "ntfy_topic": "hvac-controller-e09a60e98b08",
+  "gotify_url": "https://notify.matthewpsimons.com",
+  "notify_level": "critical",
+  "zone_lag_alert_degrees": 3,
+  "zone_lag_alert_minutes": 90,
   "temp_anomaly_max_delta": 5.0,
   "temp_anomaly_garage_delta": 25.0,
   "temp_max_anomalies": 6,

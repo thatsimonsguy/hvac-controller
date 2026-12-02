@@ -14,6 +14,7 @@ import (
 	"github.com/thatsimonsguy/hvac-controller/internal/env"
 	"github.com/thatsimonsguy/hvac-controller/internal/gpio"
 	"github.com/thatsimonsguy/hvac-controller/internal/model"
+	"github.com/thatsimonsguy/hvac-controller/internal/notifications"
 )
 
 type invalidTempService struct{ calls int }
@@ -146,4 +147,77 @@ func TestRunBufferCycleCoolingForcesOffRunningBoiler(t *testing.T) {
 
 	assert.Equal(t, []string{"boiler1"}, deactivated, "running boiler is turned off in cooling mode")
 	assert.Empty(t, activated, "nothing is energized; the boiler never is in cooling")
+}
+
+// The backup boiler firing in heating mode sends the early-warning notification with the buffer
+// tank temperature; the control decisions are unchanged.
+func TestRunBufferCycleBoilerStartNotifies(t *testing.T) {
+	origCfg := env.Cfg
+	origCurrentlyActive := gpio.CurrentlyActive
+	origCanToggle := device.CanToggle
+	origActivateHP := device.ActivateHeatPump
+	origActivateBoiler := device.ActivateBoiler
+	defer func() {
+		env.Cfg = origCfg
+		gpio.CurrentlyActive = origCurrentlyActive
+		device.CanToggle = origCanToggle
+		device.ActivateHeatPump = origActivateHP
+		device.ActivateBoiler = origActivateBoiler
+	}()
+	rec := &notifications.Recorder{}
+	defer notifications.SetNotifier(rec)()
+
+	env.Cfg = &config.Config{
+		HeatingThreshold: 105, CoolingThreshold: 40, Spread: 5, SecondaryMargin: 10, TertiaryMargin: 30,
+		RoleRotationMinutes: 1440, PollIntervalSeconds: 10,
+	}
+
+	dbConn, err := sql.Open("sqlite3", ":memory:")
+	assert.NoError(t, err)
+	defer dbConn.Close()
+	schema, err := os.ReadFile("../../../db/schema.sql")
+	assert.NoError(t, err)
+	_, err = dbConn.Exec(string(schema))
+	assert.NoError(t, err)
+	_, err = dbConn.Exec(`INSERT INTO system (id, system_mode) VALUES (1, 'heating')`)
+	assert.NoError(t, err)
+
+	var activated []string
+	gpio.CurrentlyActive = func(model.GPIOPin) bool { return false }
+	device.CanToggle = func(*model.Device, time.Time) bool { return true }
+	device.ActivateHeatPump = func(hp *model.HeatPump, _ *sql.DB) { activated = append(activated, hp.Name) }
+	device.ActivateBoiler = func(b *model.Boiler, _ *sql.DB) { activated = append(activated, b.Name) }
+
+	refresher := &SourceRefresher{Provider: fixedProvider{sources: HeatSources{
+		Primary:   &model.HeatPump{Device: model.Device{Name: "hp1", Online: true, Pin: model.GPIOPin{Number: 1}}, IsPrimary: true, LastRotated: time.Now()},
+		Secondary: &model.HeatPump{Device: model.Device{Name: "hp2", Online: true, Pin: model.GPIOPin{Number: 2}}, LastRotated: time.Now()},
+		Tertiary:  &model.Boiler{Device: model.Device{Name: "boiler1", Online: true, Pin: model.GPIOPin{Number: 3}}},
+	}}}
+
+	// 80F: heat pumps start, boiler (on below 75) does not - no notification.
+	runBufferCycle(dbConn, fixedTempService{temp: 80}, refresher, "buffer_tank")
+	assert.Equal(t, []string{"hp1", "hp2"}, activated)
+	assert.Empty(t, rec.Events())
+
+	// 70.4F: boiler starts too.
+	activated = nil
+	runBufferCycle(dbConn, fixedTempService{temp: 70.4}, refresher, "buffer_tank")
+	assert.Equal(t, []string{"hp1", "hp2", "boiler1"}, activated)
+	evs := rec.Events()
+	if assert.Len(t, evs, 1) {
+		assert.Equal(t, notifications.KeyBoilerStarted, evs[0].Key)
+		assert.Equal(t, notifications.ClassCritical, evs[0].Class)
+		assert.Equal(t, notifications.BoilerCooldown, evs[0].Cooldown)
+		assert.Contains(t, evs[0].Message, "The buffer tank is at 70°F.")
+	}
+}
+
+func TestNotifyBoilerStartedOnlyInHeating(t *testing.T) {
+	rec := &notifications.Recorder{}
+	defer notifications.SetNotifier(rec)()
+	notifyBoilerStarted(model.ModeCooling, 70)
+	notifyBoilerStarted(model.ModeOff, 70)
+	assert.Empty(t, rec.Events())
+	notifyBoilerStarted(model.ModeHeating, 70)
+	assert.Len(t, rec.Events(), 1)
 }

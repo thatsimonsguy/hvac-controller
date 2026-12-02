@@ -5,17 +5,20 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/thatsimonsguy/hvac-controller/internal/notifications"
 )
 
 // Mock notification sender
 type MockNotifier struct {
-	calls []string
+	calls  []string
+	events []notifications.Event
 }
 
-func (m *MockNotifier) Send(title, message string) error {
-	fullMsg := title + ": " + message
-	m.calls = append(m.calls, fullMsg)
-	return nil
+func (m *MockNotifier) Notify(ev notifications.Event) bool {
+	m.calls = append(m.calls, ev.Title+": "+ev.Message)
+	m.events = append(m.events, ev)
+	return true
 }
 
 // Mock shutdown handler
@@ -182,7 +185,7 @@ func TestZoneSensorDisable(t *testing.T) {
 		expectedAnomalyCount:     6,
 		expectedDisabled:         true,
 		expectedShutdown:         false,
-		expectedNotification:     "HVAC Sensor Failure: [Main Floor Zone Disabled] Main Floor: 30.0°F (6 anomalies, last good: 71.5°F)",
+		expectedNotification:     "HVAC: Main Floor sensor failed: The Main Floor temperature sensor is giving bad readings, so heating and cooling for Main Floor are paused until it recovers. Its last good reading was 72°F.",
 	}
 	runScenario(t, scenario)
 }
@@ -206,7 +209,7 @@ func TestBufferTankShutdown(t *testing.T) {
 		expectedAnomalyCount:     6,
 		expectedDisabled:         true,
 		expectedShutdown:         true,
-		expectedNotification:     "HVAC Sensor Failure: [System Shutdown] Buffer Tank: 60.0°F (6 anomalies, last good: 106.5°F)",
+		expectedNotification:     "HVAC: SYSTEM SHUT DOWN - tank sensor failed: The buffer tank temperature sensor stopped giving good readings, so the controller turned off all heating and cooling and shut itself down. The house has no heat or cooling until someone fixes it and restarts the controller.",
 	}
 	runScenario(t, scenario)
 }
@@ -326,9 +329,50 @@ func TestRecoveryAfterDisable(t *testing.T) {
 		expectedDisabled:     false,
 		expectedShutdown:     false,
 		expectedNotifications: []string{
-			"HVAC Sensor Failure: [Main Floor Zone Disabled] Main Floor: 30.0°F (6 anomalies, last good: 71.0°F)",
-			"HVAC Sensor Recovery: [Main Floor Zone Recovered] Main Floor: 71.5°F (6 consecutive good readings)",
+			"HVAC: Main Floor sensor failed: The Main Floor temperature sensor is giving bad readings, so heating and cooling for Main Floor are paused until it recovers. Its last good reading was 71°F.",
+			"HVAC: Main Floor sensor recovered: The Main Floor temperature sensor is reading normally again (72°F), and heating and cooling for Main Floor have resumed.",
 		},
 	}
 	runScenario(t, scenario)
+}
+
+// Sensor failure is critical and its recovery is the resolved follow-up for the same key; the
+// buffer tank failure is critical too.
+func TestSensorNotificationClasses(t *testing.T) {
+	mock := &MockNotifier{}
+	svc := NewServiceForTest(nil, 30, &TestDeps{Notifier: mock, Shutdowner: &MockShutdown{}})
+	readings := []float64{70, 71, 70, 71, 70.5, 71, 45, 40, 38, 35, 32, 30, 70, 71, 70.5, 71, 70, 71.5}
+	for i, temp := range readings {
+		svc.processReading("main_floor_sensor", "main_floor", temp, time.Now().Add(time.Duration(i*30)*time.Second))
+	}
+	if assert.Len(t, mock.events, 2) {
+		assert.Equal(t, notifications.ClassCritical, mock.events[0].Class)
+		assert.Equal(t, "sensor.main_floor", mock.events[0].Key)
+		assert.Equal(t, notifications.ClassResolved, mock.events[1].Class)
+		assert.Equal(t, "sensor.main_floor", mock.events[1].Resolves)
+	}
+
+	mock = &MockNotifier{}
+	shut := &MockShutdown{}
+	svc = NewServiceForTest(nil, 30, &TestDeps{Notifier: mock, Shutdowner: shut})
+	for i, temp := range []float64{105, 106, 105, 106, 105.5, 106, 80, 75, 70, 65, 62, 60} {
+		svc.processReading("buffer_tank", "buffer_tank", temp, time.Now().Add(time.Duration(i*30)*time.Second))
+	}
+	assert.True(t, shut.shutdownCalled)
+	if assert.Len(t, mock.events, 1) {
+		assert.Equal(t, notifications.ClassCritical, mock.events[0].Class)
+		assert.Contains(t, mock.events[0].Title, "SYSTEM SHUT DOWN")
+	}
+}
+
+// A service built without a notifier (as the API tests do) falls back to the process-wide one
+// instead of panicking.
+func TestNilNotifierFallsBack(t *testing.T) {
+	rec := &notifications.Recorder{}
+	defer notifications.SetNotifier(rec)()
+	svc := NewServiceForTest(nil, 30, &TestDeps{Shutdowner: &MockShutdown{}})
+	for i, temp := range []float64{70, 71, 70, 71, 70.5, 71, 45, 40, 38, 35, 32, 30} {
+		svc.processReading("main_floor_sensor", "main_floor", temp, time.Now().Add(time.Duration(i*30)*time.Second))
+	}
+	assert.Len(t, rec.Events(), 1)
 }

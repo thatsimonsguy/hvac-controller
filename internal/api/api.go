@@ -13,6 +13,7 @@ import (
 	"github.com/thatsimonsguy/hvac-controller/db"
 	"github.com/thatsimonsguy/hvac-controller/internal/config"
 	"github.com/thatsimonsguy/hvac-controller/internal/model"
+	"github.com/thatsimonsguy/hvac-controller/internal/notifications"
 	"github.com/thatsimonsguy/hvac-controller/internal/temperature"
 )
 
@@ -210,6 +211,9 @@ func (s *Server) setSystemMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	
+	// Read-only snapshot for the info notification (did the mode actually change; which override).
+	before, beforeErr := db.GetSystemModeState(s.db)
+
 	deferred, err := db.RequestSystemMode(s.db, systemMode)
 	if err != nil {
 		log.Error().Err(err).Str("mode", req.Mode).Msg("Failed to update system mode")
@@ -219,8 +223,16 @@ func (s *Server) setSystemMode(w http.ResponseWriter, r *http.Request) {
 	
 	if deferred {
 		log.Info().Str("requested_mode", req.Mode).Msg("Failsafe override active - system mode request deferred until override clears")
+		overrideMode := model.SystemMode("")
+		if beforeErr == nil {
+			overrideMode = before.Mode
+		}
+		notifications.Notify(notifications.SystemModeDeferred(systemMode, overrideMode))
 	} else {
 		log.Info().Str("mode", req.Mode).Msg("System mode updated via API")
+		if beforeErr != nil || before.Mode != systemMode {
+			notifications.Notify(notifications.SystemModeChanged(systemMode))
+		}
 	}
 	s.writeSystemModeState(w)
 }
@@ -422,6 +434,7 @@ func (s *Server) setDeviceMaintenance(w http.ResponseWriter, r *http.Request, de
 	}
 
 	log.Info().Str("device", deviceName).Bool("maintenance", req.Maintenance).Msg("Device maintenance state updated via API")
+	notifications.Notify(notifications.DeviceMaintenance(deviceName, req.Maintenance))
 	w.WriteHeader(http.StatusOK)
 }
 

@@ -181,10 +181,16 @@ func TestShippingConfigValidates(t *testing.T) {
 	defer f.Close()
 
 	var cfg Config
+	cfg.applyNotificationDefaults()
 	if !assert.NoError(t, json.NewDecoder(f).Decode(&cfg)) {
 		return
 	}
 	assert.NotPanics(t, func() { cfg.validate() })
+	assert.NotPanics(t, func() { cfg.validateNotifications() })
+	assert.Equal(t, "https://notify.matthewpsimons.com", cfg.GotifyURL)
+	assert.Equal(t, "critical", cfg.NotifyLevel)
+	assert.Equal(t, 3.0, cfg.ZoneLagAlertDegrees)
+	assert.Equal(t, 90, cfg.ZoneLagAlertMinutes)
 
 	min, max := cfg.ZoneSetpointLimits("garage")
 	assert.Equal(t, 50.0, min)
@@ -194,4 +200,56 @@ func TestShippingConfigValidates(t *testing.T) {
 	assert.Equal(t, 85.0, max)
 	assert.True(t, IsFailsafeIgnoredZone("garage"))
 	assert.False(t, IsFailsafeIgnoredZone("main_floor"))
+}
+
+func decodeWithDefaults(t *testing.T, js string) *Config {
+	t.Helper()
+	var cfg Config
+	cfg.applyNotificationDefaults()
+	if err := json.Unmarshal([]byte(js), &cfg); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return &cfg
+}
+
+func TestNotificationDefaultsWhenAbsent(t *testing.T) {
+	cfg := decodeWithDefaults(t, `{}`)
+	assert.Equal(t, "critical", cfg.NotifyLevel)
+	assert.Equal(t, 3.0, cfg.ZoneLagAlertDegrees)
+	assert.Equal(t, 90, cfg.ZoneLagAlertMinutes)
+	assert.Equal(t, "", cfg.GotifyURL, "no URL means notifications are disabled, not an error")
+	assert.NotPanics(t, func() { cfg.validateNotifications() })
+}
+
+func TestNotificationSettingsValidation(t *testing.T) {
+	ok := []string{
+		`{"notify_level":"info"}`,
+		`{"notify_level":"critical","gotify_url":"https://notify.example.com"}`,
+		`{"gotify_url":"http://192.168.1.10:8080/gotify/"}`,
+		`{"zone_lag_alert_degrees":0.5,"zone_lag_alert_minutes":10}`,
+		`{"zone_lag_alert_degrees":20,"zone_lag_alert_minutes":1440}`,
+	}
+	for _, js := range ok {
+		cfg := decodeWithDefaults(t, js)
+		assert.NotPanics(t, func() { cfg.validateNotifications() }, js)
+	}
+
+	bad := []string{
+		`{"notify_level":"warning"}`,
+		`{"notify_level":""}`,
+		`{"gotify_url":"notify.example.com"}`,
+		`{"gotify_url":"ftp://notify.example.com"}`,
+		`{"gotify_url":"https://user:pass@notify.example.com"}`,
+		`{"gotify_url":"https://notify.example.com/?token=abc"}`,
+		`{"zone_lag_alert_degrees":0}`,
+		`{"zone_lag_alert_degrees":-1}`,
+		`{"zone_lag_alert_degrees":25}`,
+		`{"zone_lag_alert_minutes":0}`,
+		`{"zone_lag_alert_minutes":5}`,
+		`{"zone_lag_alert_minutes":2000}`,
+	}
+	for _, js := range bad {
+		cfg := decodeWithDefaults(t, js)
+		assert.Panics(t, func() { cfg.validateNotifications() }, js)
+	}
 }

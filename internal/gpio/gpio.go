@@ -22,7 +22,15 @@ var safeMode bool
 // readPinLevel is a mockable wrapper for pinctrl.ReadLevel
 var readPinLevel = pinctrl.ReadLevel
 
+// ValidateInitialPinStates sets every relay pin to its safe startup state.
 func ValidateInitialPinStates(dbConn *sql.DB) error {
+	_, err := CorrectInitialPinStates(dbConn)
+	return err
+}
+
+// CorrectInitialPinStates is ValidateInitialPinStates that also reports how many pins were in the
+// wrong state and had to be corrected.
+func CorrectInitialPinStates(dbConn *sql.DB) (int, error) {
 	type pinWithMeta struct {
 		Name       string
 		Pin        model.GPIOPin
@@ -33,11 +41,11 @@ func ValidateInitialPinStates(dbConn *sql.DB) error {
 
 	heatPumps, err := db.GetHeatPumps(dbConn)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	systemMode, err := db.GetSystemMode(dbConn)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	for _, hp := range heatPumps {
@@ -59,7 +67,7 @@ func ValidateInitialPinStates(dbConn *sql.DB) error {
 
 	airHandlers, err := db.GetAirHandlers(dbConn)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, ah := range airHandlers {
 		checks = append(checks,
@@ -69,14 +77,14 @@ func ValidateInitialPinStates(dbConn *sql.DB) error {
 	}
 	boilers, err := db.GetBoilers(dbConn)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, b := range boilers {
 		checks = append(checks, pinWithMeta{b.Name, b.Pin, false})
 	}
 	radiantLoops, err := db.GetRadiantLoops(dbConn)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, rf := range radiantLoops {
 		checks = append(checks, pinWithMeta{rf.Name, rf.Pin, false})
@@ -84,7 +92,7 @@ func ValidateInitialPinStates(dbConn *sql.DB) error {
 
 	mainPower, err := db.GetMainPowerPin(dbConn)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	checks = append(checks, pinWithMeta{"main_power", mainPower, false})
 
@@ -93,7 +101,7 @@ func ValidateInitialPinStates(dbConn *sql.DB) error {
 	for _, check := range checks {
 		level, err := readPinLevel(check.Pin.Number)
 		if err != nil {
-			return fmt.Errorf("failed to read pin level for %s (GPIO %d): %w", check.Name, check.Pin.Number, err)
+			return correctedCount, fmt.Errorf("failed to read pin level for %s (GPIO %d): %w", check.Name, check.Pin.Number, err)
 		}
 		isActive := (check.Pin.ActiveHigh && level) || (!check.Pin.ActiveHigh && !level)
 		if isActive != check.ShouldBeOn {
@@ -121,7 +129,7 @@ func ValidateInitialPinStates(dbConn *sql.DB) error {
 		log.Info().Msg("All pins in safe state at startup")
 	}
 
-	return nil
+	return correctedCount, nil
 }
 
 func contains(list []string, val string) bool {

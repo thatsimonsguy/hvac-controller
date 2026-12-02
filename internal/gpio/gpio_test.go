@@ -113,7 +113,8 @@ func TestValidateInitialPinStates_AllSafe(t *testing.T) {
 	}
 
 	// Run validation
-	err := ValidateInitialPinStates(db)
+	corrected, err := CorrectInitialPinStates(db)
+	assert.Equal(t, 0, corrected)
 
 	// Assert
 	assert.NoError(t, err)
@@ -160,10 +161,11 @@ func TestValidateInitialPinStates_CorrectionNeeded(t *testing.T) {
 	}
 
 	// Run validation
-	err := ValidateInitialPinStates(db)
+	corrected, err := CorrectInitialPinStates(db)
 
 	// Assert
 	assert.NoError(t, err)
+	assert.Equal(t, 2, corrected, "reports the number of corrected pins")
 	assert.Equal(t, 2, len(correctedPins), "Should correct 2 unsafe pins")
 	assert.Equal(t, "deactivate", correctedPins[23], "Pin 23 should be deactivated")
 	assert.Equal(t, "deactivate", correctedPins[5], "Pin 5 should be deactivated")

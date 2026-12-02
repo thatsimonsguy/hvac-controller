@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 
 	"github.com/rs/zerolog"
@@ -67,7 +68,14 @@ type Config struct {
 	DDNamespace   string   `json:"dd_namespace"`
 	DDTags        []string `json:"dd_tags"`
 
-	NtfyTopic string `json:"ntfy_topic"`
+	// Notifications go to a Gotify server. The token is never in config: it comes from the
+	// GOTIFY_TOKEN environment variable. notify_level is "critical" (default) or "info".
+	GotifyURL   string `json:"gotify_url"`
+	NotifyLevel string `json:"notify_level"`
+	// A heating (cooling) zone that stays at least ZoneLagAlertDegrees below (above) its set point
+	// for ZoneLagAlertMinutes without improving triggers a notification.
+	ZoneLagAlertDegrees float64 `json:"zone_lag_alert_degrees"`
+	ZoneLagAlertMinutes int     `json:"zone_lag_alert_minutes"`
 
 	TempAnomalyMaxDelta    float64 `json:"temp_anomaly_max_delta"`
 	TempAnomalyGarageDelta float64 `json:"temp_anomaly_garage_delta"`
@@ -152,6 +160,7 @@ func Load() *Config {
 	defer f.Close()
 
 	var cfg Config
+	cfg.applyNotificationDefaults()
 	if err := json.NewDecoder(f).Decode(&cfg); err != nil {
 		panic(fmt.Sprintf("Failed to parse config file: %s", err))
 	}
@@ -161,7 +170,46 @@ func Load() *Config {
 	cfg.SafeMode = safeMode
 
 	cfg.validate()
+	cfg.validateNotifications()
 	return &cfg
+}
+
+// Notification setting defaults, used when the key is absent from config.json.
+const (
+	DefaultNotifyLevel         = "critical"
+	DefaultZoneLagAlertDegrees = 3.0
+	DefaultZoneLagAlertMinutes = 90
+)
+
+// applyNotificationDefaults fills notification settings before config.json is decoded, so absent
+// keys keep their defaults while an explicit (possibly invalid) value is still seen by validation.
+func (cfg *Config) applyNotificationDefaults() {
+	cfg.NotifyLevel = DefaultNotifyLevel
+	cfg.ZoneLagAlertDegrees = DefaultZoneLagAlertDegrees
+	cfg.ZoneLagAlertMinutes = DefaultZoneLagAlertMinutes
+}
+
+// validateNotifications checks the notification settings. Kept apart from validate() so tests that
+// build a bare Config for the structural checks are unaffected.
+func (cfg *Config) validateNotifications() {
+	if cfg.NotifyLevel != "critical" && cfg.NotifyLevel != "info" {
+		panic(fmt.Sprintf("notify_level %q is invalid: must be \"critical\" or \"info\"", cfg.NotifyLevel))
+	}
+	if cfg.GotifyURL != "" {
+		u, err := url.Parse(cfg.GotifyURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			panic(fmt.Sprintf("gotify_url %q is invalid: must be an http(s) URL such as https://gotify.example.com", cfg.GotifyURL))
+		}
+		if u.User != nil || u.RawQuery != "" {
+			panic("gotify_url must not contain credentials or a query string; the token comes from GOTIFY_TOKEN")
+		}
+	}
+	if cfg.ZoneLagAlertDegrees <= 0 || cfg.ZoneLagAlertDegrees > 20 {
+		panic(fmt.Sprintf("zone_lag_alert_degrees %.1f is invalid: must be greater than 0 and at most 20", cfg.ZoneLagAlertDegrees))
+	}
+	if cfg.ZoneLagAlertMinutes < 10 || cfg.ZoneLagAlertMinutes > 1440 {
+		panic(fmt.Sprintf("zone_lag_alert_minutes %d is invalid: must be between 10 and 1440", cfg.ZoneLagAlertMinutes))
+	}
 }
 
 func parseLogLevel(level string) zerolog.Level {

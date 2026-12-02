@@ -11,6 +11,7 @@ import (
 	"github.com/thatsimonsguy/hvac-controller/internal/device"
 	"github.com/thatsimonsguy/hvac-controller/internal/env"
 	"github.com/thatsimonsguy/hvac-controller/internal/model"
+	"github.com/thatsimonsguy/hvac-controller/internal/notifications"
 )
 
 // ignoredZones is defined in config so startup validation can check non-ignored zones' setpoint
@@ -38,6 +39,7 @@ type FailsafeAction struct {
 	ClearOverride   bool
 	OverrideMode    model.SystemMode
 	TriggerZone     string
+	TriggerLabel    string // zone label for notifications; falls back to TriggerZone
 	TriggerTemp     float64
 	ActivateZones   map[string]model.SystemMode // zoneID -> mode
 	DeactivateZones []string
@@ -124,6 +126,7 @@ func evaluateFailsafeActions(zoneStates []ZoneState, overrideActive bool, minTem
 	var needsOverride bool
 	var requiredMode model.SystemMode
 	var triggerZone string
+	var triggerLabel string
 	var triggerTemp float64
 
 	for _, zoneState := range zoneStates {
@@ -152,6 +155,7 @@ func evaluateFailsafeActions(zoneStates []ZoneState, overrideActive bool, minTem
 			needsOverride = true
 			requiredMode = model.ModeHeating
 			triggerZone = zoneState.Zone.ID
+			triggerLabel = zoneState.Zone.Label
 			triggerTemp = zoneState.Temperature
 			log.Warn().
 				Str("zone", zoneState.Zone.ID).
@@ -165,6 +169,7 @@ func evaluateFailsafeActions(zoneStates []ZoneState, overrideActive bool, minTem
 			needsOverride = true
 			requiredMode = model.ModeCooling
 			triggerZone = zoneState.Zone.ID
+			triggerLabel = zoneState.Zone.Label
 			triggerTemp = zoneState.Temperature
 			log.Warn().
 				Str("zone", zoneState.Zone.ID).
@@ -181,6 +186,7 @@ func evaluateFailsafeActions(zoneStates []ZoneState, overrideActive bool, minTem
 		action.SetOverride = true
 		action.OverrideMode = requiredMode
 		action.TriggerZone = triggerZone
+		action.TriggerLabel = triggerLabel
 		action.TriggerTemp = triggerTemp
 		action.ActivateZones[triggerZone] = requiredMode
 
@@ -226,15 +232,23 @@ func executeFailsafeActions(dbConn *sql.DB, action FailsafeAction) {
 			log.Error().Err(err).Msg("Failed to set system override")
 			return
 		}
+		notifyOverrideStarted(action)
 	}
 
 	if action.ClearOverride {
 		log.Info().Msg("All zones within safe range - clearing failsafe override")
 
+		// Read-only lookup for the notification: which protection was running.
+		overrideMode := model.SystemMode("")
+		if state, err := db.GetSystemModeState(dbConn); err == nil {
+			overrideMode = state.Mode
+		}
+
 		if err := db.ClearSystemOverride(dbConn); err != nil {
 			log.Error().Err(err).Msg("Failed to clear system override")
 			return
 		}
+		notifyOverrideEnded(dbConn, overrideMode)
 	}
 
 	// Activate zones as needed
@@ -297,4 +311,23 @@ func deactivateZoneDistribution(dbConn *sql.DB, zoneID string) {
 			device.DeactivateRadiantLoop(loop, dbConn)
 		}
 	}
+}
+// notifyOverrideStarted sends the critical "protection on" notification. Observes only.
+func notifyOverrideStarted(action FailsafeAction) {
+	label := action.TriggerLabel
+	if label == "" {
+		label = action.TriggerZone
+	}
+	notifications.Notify(notifications.FailsafeStarted(action.OverrideMode, label, action.TriggerTemp))
+}
+
+// notifyOverrideEnded sends the "protection off" follow-up with the mode the system returned to.
+// Observes only: it reads the restored mode after ClearSystemOverride has committed.
+func notifyOverrideEnded(dbConn *sql.DB, overrideMode model.SystemMode) {
+	returnedTo, err := db.GetSystemMode(dbConn)
+	if err != nil {
+		log.Error().Err(err).Msg("Could not read restored system mode for notification")
+		returnedTo = model.ModeOff
+	}
+	notifications.Notify(notifications.FailsafeEnded(overrideMode, returnedTo))
 }

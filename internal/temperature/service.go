@@ -2,7 +2,6 @@ package temperature
 
 import (
 	"database/sql"
-	"fmt"
 	"math"
 	"path/filepath"
 	"sync"
@@ -36,9 +35,9 @@ type ReadingHistory struct {
 	SensorZone       string // Zone ID for this sensor
 }
 
-// Notifier interface for sending notifications
+// Notifier receives notification events. It must not block.
 type Notifier interface {
-	Send(title, message string) error
+	Notify(ev notifications.Event) bool
 }
 
 // Shutdowner interface for system shutdown
@@ -102,6 +101,9 @@ func NewServiceForTest(dbConn *sql.DB, pollIntervalSeconds int, deps *TestDeps) 
 		notifier:        deps.Notifier,
 		shutdowner:      deps.Shutdowner,
 	}
+	if s.notifier == nil {
+		s.notifier = &realNotifier{}
+	}
 
 	return s
 }
@@ -109,8 +111,8 @@ func NewServiceForTest(dbConn *sql.DB, pollIntervalSeconds int, deps *TestDeps) 
 // Real implementations
 type realNotifier struct{}
 
-func (r *realNotifier) Send(title, message string) error {
-	return notifications.Send(title, message)
+func (r *realNotifier) Notify(ev notifications.Event) bool {
+	return notifications.Notify(ev)
 }
 
 type realShutdowner struct{}
@@ -575,7 +577,7 @@ func (s *Service) checkDisableThreshold(sensorID string, history *ReadingHistory
 		history.DisabledAt = time.Now()
 
 		zoneName := s.getZoneName(history.SensorZone)
-		s.sendDisableNotification(history.SensorZone, zoneName, temp, history.LastGoodReading.Temperature)
+		s.sendDisableNotification(history.SensorZone, zoneName, history.LastGoodReading.Temperature)
 
 		// If buffer tank, shutdown system
 		if history.SensorZone == "buffer_tank" {
@@ -604,34 +606,15 @@ func (s *Service) getZoneName(zoneID string) string {
 	}
 }
 
-// sendDisableNotification sends notification when sensor is disabled
-func (s *Service) sendDisableNotification(zoneID, zoneName string, currentTemp, lastGoodTemp float64) {
-	var prefix string
-	if zoneID == "buffer_tank" {
-		prefix = "[System Shutdown]"
-	} else {
-		prefix = fmt.Sprintf("[%s Zone Disabled]", zoneName)
-	}
-
-	message := fmt.Sprintf("%s %s: %.1f°F (%d anomalies, last good: %.1f°F)",
-		prefix, zoneName, currentTemp, s.maxAnomalies, lastGoodTemp)
-
-	err := s.notifier.Send("HVAC Sensor Failure", message)
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to send sensor failure notification")
-	}
+// sendDisableNotification sends a critical notification when a sensor is disabled. For the buffer
+// tank this is the system shutdown message.
+func (s *Service) sendDisableNotification(zoneID, zoneName string, lastGoodTemp float64) {
+	s.notifier.Notify(notifications.SensorFailed(zoneID, zoneName, lastGoodTemp))
 }
 
-// sendRecoveryNotification sends notification when sensor recovers
+// sendRecoveryNotification sends the follow-up when a disabled sensor recovers
 func (s *Service) sendRecoveryNotification(zoneID string, temp float64) {
-	zoneName := s.getZoneName(zoneID)
-	message := fmt.Sprintf("[%s Zone Recovered] %s: %.1f°F (%d consecutive good readings)",
-		zoneName, zoneName, temp, s.maxAnomalies)
-
-	err := s.notifier.Send("HVAC Sensor Recovery", message)
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to send sensor recovery notification")
-	}
+	s.notifier.Notify(notifications.SensorRecovered(zoneID, s.getZoneName(zoneID), temp))
 }
 
 func (s *Service) GetTemperature(sensorID string) (float64, bool) {

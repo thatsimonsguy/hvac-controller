@@ -13,6 +13,7 @@ import (
 	"github.com/thatsimonsguy/hvac-controller/internal/env"
 	"github.com/thatsimonsguy/hvac-controller/internal/gpio"
 	"github.com/thatsimonsguy/hvac-controller/internal/model"
+	"github.com/thatsimonsguy/hvac-controller/internal/notifications"
 	"github.com/thatsimonsguy/hvac-controller/system/shutdown"
 )
 
@@ -129,10 +130,22 @@ func runBufferCycle(dbConn *sql.DB, tempService TemperatureService, refresher *S
 			gpio.CurrentlyActive(sources.Tertiary.Pin),
 			bufferTemp,
 			mode,
-			func() { device.ActivateBoiler(sources.Tertiary, dbConn) },
+			func() {
+				device.ActivateBoiler(sources.Tertiary, dbConn)
+				notifyBoilerStarted(mode, bufferTemp)
+			},
 			func() { device.DeactivateBoiler(sources.Tertiary, dbConn) },
 		)
 	}
+}
+
+// notifyBoilerStarted sends the early-warning notification when the backup boiler fires in heating
+// mode. Observes only; the notification sender applies the 6-hour cooldown.
+func notifyBoilerStarted(mode model.SystemMode, bufferTemp float64) {
+	if mode != model.ModeHeating {
+		return
+	}
+	notifications.Notify(notifications.BoilerStarted(bufferTemp))
 }
 
 func EvaluateAndToggle(

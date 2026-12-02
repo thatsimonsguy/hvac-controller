@@ -1,3 +1,6 @@
 # ignore the binary
 /hvac-controller
 /test-hvac.db
+# runtime state on the Pi (database, controller run-state marker); keep the directory itself
+/data/*
+!/data/.gitkeep

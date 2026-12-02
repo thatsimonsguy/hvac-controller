@@ -19,6 +19,8 @@ import (
 	"github.com/thatsimonsguy/hvac-controller/internal/datadog"
 	"github.com/thatsimonsguy/hvac-controller/internal/env"
 	"github.com/thatsimonsguy/hvac-controller/internal/notifications"
+	"github.com/thatsimonsguy/hvac-controller/internal/runstate"
+	"github.com/thatsimonsguy/hvac-controller/internal/zonelag"
 	"github.com/thatsimonsguy/hvac-controller/internal/temperature"
 	"github.com/thatsimonsguy/hvac-controller/internal/gpio"
 	"github.com/thatsimonsguy/hvac-controller/internal/logging"
@@ -34,8 +36,9 @@ func main() {
 		datadog.InitMetrics()
 	}
 
-	// Initialize notifications
-	notifications.Init()
+	// Initialize notifications (Gotify). The token comes only from the environment; a missing URL
+	// or token logs a warning and leaves notifications disabled.
+	notifications.Init(env.Cfg.GotifyURL, os.Getenv(notifications.TokenEnvVar), notifications.Level(env.Cfg.NotifyLevel))
 
 	// Initialize the DB
 	db.InitConfig(env.Cfg)
@@ -56,6 +59,23 @@ func main() {
 
 	log.Info().Msg("Starting HVAC controller")
 
+	// Record this run and report if the previous one did not shut down cleanly.
+	runStatePath := runstate.Path(env.Cfg.StateFilePath)
+	startKind, restartAlert, loadErr, saveErr := runstate.Startup(runStatePath, time.Now())
+	if loadErr != nil {
+		log.Warn().Err(loadErr).Str("path", runStatePath).Msg("Could not read previous run state - treating as first start")
+	}
+	if saveErr != nil {
+		log.Error().Err(saveErr).Str("path", runStatePath).Msg("Could not write run state")
+	}
+	log.Info().Str("start", startKind.String()).Bool("restart_alert", restartAlert).Msg("Previous run checked")
+	switch {
+	case restartAlert:
+		notifications.Notify(notifications.UnexpectedRestart())
+	case startKind == runstate.CleanStart:
+		notifications.Notify(notifications.ControllerStarted())
+	}
+
 	// Ensure services are properly installed and enabled on every run
 	if err := startup.EnsureServicesReady(dbConn); err != nil {
 		shutdown.ShutdownWithError(err, "Failed to ensure services are ready")
@@ -69,8 +89,12 @@ func main() {
 		}
 	}
 
-	if err := gpio.ValidateInitialPinStates(dbConn); err != nil {
+	pinsCorrected, err := gpio.CorrectInitialPinStates(dbConn)
+	if err != nil {
 		shutdown.ShutdownWithError(err, "Failed to initialize pin states")
+	}
+	if pinsCorrected > 0 {
+		notifications.Notify(notifications.PinsCorrected(pinsCorrected))
 	}
 
 	mainPowerPin, err := db.GetMainPowerPin(dbConn)
@@ -102,6 +126,10 @@ func main() {
 	time.Sleep(3 * time.Second)
 	failsafecontroller.RunFailsafeController(dbConn, tempService)
 
+	// Watch for zones that are not reaching their set point (observes only).
+	zonelag.NewMonitor(dbConn, tempService, env.Cfg.ZoneLagAlertDegrees, env.Cfg.ZoneLagAlertMinutes).
+		Run(time.Duration(env.Cfg.PollIntervalSeconds) * time.Second)
+
 	// Start REST API server
 	apiServer := api.NewServer(dbConn, tempService, env.Cfg)
 	go func() {
@@ -115,5 +143,8 @@ func main() {
 
 	<-sig
 	log.Info().Msg("Shutdown signal received — exiting")
+	if err := runstate.MarkCleanExit(runStatePath, time.Now()); err != nil {
+		log.Error().Err(err).Str("path", runStatePath).Msg("Could not record clean shutdown")
+	}
 	shutdown.Shutdown()
 }
