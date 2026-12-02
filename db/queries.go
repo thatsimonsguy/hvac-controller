@@ -347,3 +347,33 @@ func GetSystemOverride(db *sql.DB) (bool, error) {
 	return overrideActive, nil
 }
 
+
+// SystemModeState is the live system mode together with failsafe override state.
+// PendingMode is the mode that will be applied when the override ends; it is
+// empty when no override is active.
+type SystemModeState struct {
+	Mode           model.SystemMode
+	OverrideActive bool
+	PendingMode    model.SystemMode
+}
+
+// GetSystemModeState reads system_mode, override_active and prior_system_mode in one query.
+func GetSystemModeState(db *sql.DB) (SystemModeState, error) {
+	var mode string
+	var overrideActive bool
+	var prior sql.NullString
+	err := db.QueryRow(`SELECT system_mode, COALESCE(override_active, FALSE), prior_system_mode FROM system WHERE id = 1`).
+		Scan(&mode, &overrideActive, &prior)
+	if err != nil {
+		return SystemModeState{}, fmt.Errorf("failed to get system mode state: %w", err)
+	}
+	state := SystemModeState{Mode: model.SystemMode(mode), OverrideActive: overrideActive}
+	if overrideActive {
+		// Mirrors ClearSystemOverride: a missing prior mode restores to off.
+		state.PendingMode = model.ModeOff
+		if prior.Valid && prior.String != "" {
+			state.PendingMode = model.SystemMode(prior.String)
+		}
+	}
+	return state, nil
+}

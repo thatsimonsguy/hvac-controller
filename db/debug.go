@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 
+	"github.com/rs/zerolog/log"
+
 	"github.com/thatsimonsguy/hvac-controller/internal/model"
 )
 
@@ -12,7 +14,14 @@ func SetSystemModeCLI(dbPath, mode string) error {
 		return err
 	}
 	defer dbConn.Close()
-	return UpdateSystemMode(dbConn, model.SystemMode(mode))
+	deferred, err := RequestSystemMode(dbConn, model.SystemMode(mode))
+	if err != nil {
+		return err
+	}
+	if deferred {
+		log.Info().Str("requested_mode", mode).Msg("Failsafe override active - system mode request deferred until override clears")
+	}
+	return nil
 }
 
 func SetZoneModeCLI(dbPath, zoneID, mode string) error {

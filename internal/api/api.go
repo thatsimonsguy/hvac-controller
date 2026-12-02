@@ -23,8 +23,10 @@ type Server struct {
 }
 
 type SystemModeResponse struct {
-	Mode       string  `json:"mode"`
-	BufferTemp float64 `json:"buffer_temp"`
+	Mode           string  `json:"mode"`
+	BufferTemp     float64 `json:"buffer_temp"`
+	OverrideActive bool    `json:"override_active"`
+	PendingMode    string  `json:"pending_mode,omitempty"`
 }
 
 type SystemModeRequest struct {
@@ -168,7 +170,14 @@ func (s *Server) handleZoneOperations(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getSystemMode(w http.ResponseWriter, r *http.Request) {
-	mode, err := db.GetSystemMode(s.db)
+	s.writeSystemModeState(w)
+}
+
+// writeSystemModeState writes the current system mode, buffer temperature and
+// failsafe override state. During an override, mode is the override mode and
+// pending_mode is what will be applied when the override ends.
+func (s *Server) writeSystemModeState(w http.ResponseWriter) {
+	state, err := db.GetSystemModeState(s.db)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to get system mode")
 		s.writeError(w, http.StatusInternalServerError, err.Error())
@@ -179,8 +188,10 @@ func (s *Server) getSystemMode(w http.ResponseWriter, r *http.Request) {
 	bufferTemp, _ := s.tempService.GetTemperature("buffer_tank")
 	
 	response := SystemModeResponse{
-		Mode:       string(mode),
-		BufferTemp: bufferTemp,
+		Mode:           string(state.Mode),
+		BufferTemp:     bufferTemp,
+		OverrideActive: state.OverrideActive,
+		PendingMode:    string(state.PendingMode),
 	}
 	s.writeJSON(w, http.StatusOK, response)
 }
@@ -199,14 +210,19 @@ func (s *Server) setSystemMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	
-	if err := db.UpdateSystemMode(s.db, systemMode); err != nil {
+	deferred, err := db.RequestSystemMode(s.db, systemMode)
+	if err != nil {
 		log.Error().Err(err).Str("mode", req.Mode).Msg("Failed to update system mode")
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	
-	log.Info().Str("mode", req.Mode).Msg("System mode updated via API")
-	w.WriteHeader(http.StatusOK)
+	if deferred {
+		log.Info().Str("requested_mode", req.Mode).Msg("Failsafe override active - system mode request deferred until override clears")
+	} else {
+		log.Info().Str("mode", req.Mode).Msg("System mode updated via API")
+	}
+	s.writeSystemModeState(w)
 }
 
 func (s *Server) getZones(w http.ResponseWriter, r *http.Request) {

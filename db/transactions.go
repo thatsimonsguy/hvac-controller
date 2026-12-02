@@ -30,6 +30,8 @@ func RollbackTransaction(tx *sql.Tx) {
 	tx.Rollback()
 }
 
+// UpdateSystemMode writes system_mode unconditionally, ignoring any active
+// failsafe override. User-facing mode changes must use RequestSystemMode.
 func UpdateSystemMode(db *sql.DB, mode model.SystemMode) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -41,6 +43,36 @@ func UpdateSystemMode(db *sql.DB, mode model.SystemMode) error {
 		return fmt.Errorf("update system mode: %w", err)
 	}
 	return tx.Commit()
+}
+
+// RequestSystemMode applies a user-requested system mode. If a failsafe
+// override is active, the live system_mode is left as the override mode and the
+// request replaces prior_system_mode, so ClearSystemOverride applies it when the
+// override ends. Returns deferred=true in that case. The write happens in a
+// single UPDATE statement, so it is atomic with respect to Set/ClearSystemOverride.
+func RequestSystemMode(db *sql.DB, mode model.SystemMode) (deferred bool, err error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("start transaction: %w", err)
+	}
+	_, err = tx.Exec(`UPDATE system SET
+		prior_system_mode = CASE WHEN COALESCE(override_active, FALSE) THEN ? ELSE prior_system_mode END,
+		system_mode       = CASE WHEN COALESCE(override_active, FALSE) THEN system_mode ELSE ? END
+		WHERE id = 1`, string(mode), string(mode))
+	if err != nil {
+		tx.Rollback()
+		return false, fmt.Errorf("request system mode: %w", err)
+	}
+	// Read back inside the same transaction (write lock held) to learn which branch applied.
+	err = tx.QueryRow(`SELECT COALESCE(override_active, FALSE) FROM system WHERE id = 1`).Scan(&deferred)
+	if err != nil {
+		tx.Rollback()
+		return false, fmt.Errorf("read override state: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit system mode request: %w", err)
+	}
+	return deferred, nil
 }
 
 func UpdateZoneSetpoint(db *sql.DB, id string, setpoint float64) error {
